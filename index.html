@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tintentest für OneNote</title>
+<style>
+:root{color-scheme:light;--bg:#e9eef3;--fg:#14233b;--paper:#fff;--line:#bcd0e6;--ink:#1b3fa0;--btn:#1b3fa0;--btnfg:#fff}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101a2b;--fg:#e6edf7;--btn:#9db8ff;--btnfg:#101a2b}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:17px/1.5 "Avenir Next",system-ui,sans-serif;max-width:800px;margin-inline:auto}
+h1{font-size:1.5rem;margin:0 0 8px}
+input{width:100%;box-sizing:border-box;padding:10px;font:inherit}
+button{padding:12px 16px;margin:8px 8px 0 0;font:inherit;border:0;border-radius:6px;background:var(--btn);color:var(--btnfg)}
+canvas{display:block;width:100%;height:300px;margin-top:12px;border-radius:6px;touch-action:none;-webkit-user-select:none;background:repeating-linear-gradient(var(--paper) 0 49px,var(--line) 49px 50px)}
+#status{white-space:pre-wrap;word-break:break-word}
+</style>
+</head>
+<body>
+<h1>Tintentest für OneNote</h1>
+<label>Anwendungs-ID (Client-ID)<input id="cid" autocomplete="off"></label>
+<button id="login">Bei Microsoft anmelden</button>
+<canvas id="pad" aria-label="Schreibfläche"></canvas>
+<button id="send">An OneNote senden</button>
+<button id="clear">Fläche leeren</button>
+<p id="status" role="status">Trag die Anwendungs-ID ein und melde dich an.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const scopes = ['Notes.ReadWrite'];
+const redirectUri = location.origin + location.pathname;
+let app, strokes = [], current = null;
+
+try { $('cid').value = localStorage.getItem('cid') || ''; } catch (e) {}
+
+async function getApp() {
+  const clientId = $('cid').value.trim();
+  if (!clientId) throw new Error('Bitte zuerst die Anwendungs-ID eintragen.');
+  try { localStorage.setItem('cid', clientId); } catch (e) {}
+  if (!app) {
+    app = new msal.PublicClientApplication({
+      auth: { clientId, authority: 'https://login.microsoftonline.com/common', redirectUri },
+      cache: { cacheLocation: 'localStorage' }
+    });
+    const result = await app.handleRedirectPromise();
+    if (result) app.setActiveAccount(result.account);
+  }
+  return app;
+}
+const account = () => app.getActiveAccount() || app.getAllAccounts()[0];
+
+$('login').onclick = async () => {
+  try { await (await getApp()).loginRedirect({ scopes }); }
+  catch (e) { say(e.message); }
+};
+if ($('cid').value) getApp().then(() => { if (account()) say('Angemeldet. Schreib etwas auf die Fläche.'); }).catch(e => say(e.message));
+
+// Schreiben
+const pad = $('pad'), ctx = pad.getContext('2d');
+function redraw() {
+  pad.width = pad.clientWidth; pad.height = pad.clientHeight;
+  strokes.forEach(s => s.forEach((p, i) => i && segment(s[i - 1], p)));
+}
+function segment(a, b) {
+  ctx.strokeStyle = '#1b3fa0'; ctx.lineCap = 'round'; ctx.lineWidth = 1 + 3 * b.f;
+  ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+}
+const point = e => {
+  const r = pad.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top, f: e.pressure || 0.5 };
+};
+pad.onpointerdown = e => { pad.setPointerCapture(e.pointerId); current = [point(e)]; strokes.push(current); };
+pad.onpointermove = e => {
+  if (!current) return;
+  const p = point(e); segment(current[current.length - 1], p); current.push(p);
+};
+pad.onpointerup = pad.onpointercancel = () => current = null;
+$('clear').onclick = () => { strokes = []; redraw(); };
+addEventListener('resize', redraw); redraw();
+
+// InkML: 1 CSS-Pixel = 26,46 himetric
+function inkml() {
+  const h = v => Math.max(0, Math.round(v * 26.46));
+  const traces = strokes.map((s, i) =>
+    `<inkml:trace xml:id="st${i}" contextRef="#ctx" brushRef="#br">` +
+    s.map(p => `${h(p.x + 40)} ${h(p.y + 120)} ${Math.round(p.f * 32767)}`).join(', ') +
+    '</inkml:trace>').join('');
+  const channel = (n, u) => `<inkml:channel name="${n}" type="integer" max="32767" units="${u}"/>`;
+  const res = (n, u) => `<inkml:channelProperty channel="${n}" name="resolution" value="1" units="1/${u}"/>`;
+  return `<?xml version="1.0" encoding="utf-8"?>
+<inkml:ink xmlns:inkml="http://www.w3.org/2003/InkML">
+<inkml:definitions>
+<inkml:context xml:id="ctx"><inkml:inkSource xml:id="src">
+<inkml:traceFormat>${channel('X','himetric')}${channel('Y','himetric')}${channel('F','dev')}</inkml:traceFormat>
+<inkml:channelProperties>${res('X','himetric')}${res('Y','himetric')}${res('F','dev')}</inkml:channelProperties>
+</inkml:inkSource></inkml:context>
+<inkml:brush xml:id="br">
+<inkml:brushProperty name="width" value="70" units="himetric"/>
+<inkml:brushProperty name="height" value="70" units="himetric"/>
+<inkml:brushProperty name="color" value="#1B3FA0"/>
+</inkml:brush>
+</inkml:definitions>
+<inkml:traceGroup>${traces}</inkml:traceGroup>
+</inkml:ink>`;
+}
+
+$('send').onclick = async () => {
+  try {
+    if (!strokes.length) return say('Schreib zuerst etwas auf die Fläche.');
+    await getApp();
+    if (!account()) return say('Bitte zuerst anmelden.');
+    let token;
+    try { token = (await app.acquireTokenSilent({ scopes, account: account() })).accessToken; }
+    catch (e) { return app.acquireTokenRedirect({ scopes }); }
+
+    const form = new FormData();
+    form.append('presentation', new Blob(['<!DOCTYPE html><html><head><title>Tintentest</title></head><body></body></html>'], { type: 'text/html' }));
+    form.append('presentation-onenote-inkml', new Blob([inkml()], { type: 'application/inkml+xml' }));
+
+    say('Wird gesendet …');
+    const res = await fetch('https://graph.microsoft.com/v1.0/me/onenote/pages', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: form
+    });
+    if (res.ok) say('Seite „Tintentest“ wurde angelegt. Öffne OneNote, synchronisiere und prüfe, ob die Striche auf der Seite sind.');
+    else say(`Fehler ${res.status}:\n${await res.text()}`);
+  } catch (e) { say(e.message); }
+};
+</script>
+</body>
+</html>
